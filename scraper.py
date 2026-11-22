@@ -1,158 +1,155 @@
 #!/usr/bin/env python3
+"""UNFPA vacancies -> clean RSS 2.0 feed for cinfoPoste.
+
+Safety-first replacement for the previous scraper:
+* Only genuine job-detail links inside single-vacancy cards are considered.
+* A separate detail page is used to verify each position's actual title.
+* Only OPEN international staff grades P1-P5, D1-D2 are retained.
+* Consultancies, national posts, internships and navigation links are rejected.
+* RSS is REBUILT from current verified jobs (never re-appends old bad items).
+* If the source cannot be parsed reliably, keep the existing file unchanged.
+
+Requires Selenium + Chrome/Chromium, as in the existing GitHub Actions setup.
+The site layout may change: check GitHub Actions logs after the first run.
 """
-UNFPA Job Vacancies Scraper
-Scrapes https://www.unfpa.org/jobs using Selenium, filters by grade/type,
-and generates/updates an RSS feed in unfpa_jobs.xml.
-"""
+
+from __future__ import annotations
 
 import hashlib
 import os
 import re
+import sys
 import time
 import unicodedata
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
-from email.utils import format_datetime
-from xml.dom import minidom
+from email.utils import format_datetime, parsedate_to_datetime
+from pathlib import Path
+from urllib.parse import urlencode, urlsplit, urlunsplit
+from zoneinfo import ZoneInfo
 
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
-from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
-from selenium.webdriver.support import expected_conditions as EC
-from selenium.webdriver.support.ui import WebDriverWait
 
-# ---------------------------------------------------------------------------
-# Constants
-# ---------------------------------------------------------------------------
 BASE_URL = "https://www.unfpa.org/jobs"
-RSS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "unfpa_jobs.xml")
-MAX_INCLUDED = 50
-WAIT_SECONDS = 20
+FEED_URL = "https://cinfoposte.github.io/unfpa-jobs/unfpa_jobs.xml"
+RSS_FILE = Path(__file__).resolve().parent / "unfpa_jobs.xml"
+MAX_PAGES = 15
+MAX_INCLUDED = 100
+PAGE_DELAY_SECONDS = 2
+DETAIL_DELAY_SECONDS = 0.5
+NEW_YORK = ZoneInfo("America/New_York")
+GRADE_RE = re.compile(r"^(?:P\s*[-–]?\s*[1-5]|D\s*[-–]?\s*[12])$", re.I)
+EXCLUDED_CONTRACT_RE = re.compile(r"\b(?:CONSULTANCY|CONSULTANT|INTERNSHIP|INTERN|FELLOWSHIP|FELLOW|SERVICE CONTRACT)\b", re.I)
+BAD_TITLES = {"PAGINATION", "VIEW JOB", "VIEW", "APPLY", "NEXT", "PREVIOUS", "JOB SEARCH"}
 
-INCLUDED_GRADES = {"P-1", "P-2", "P-3", "P-4", "P-5", "D-1", "D-2"}
-EXCLUDED_GRADE_PREFIXES = ("G-", "SB-", "LSC-")
-EXCLUDED_NO_GRADES = {"NOA", "NOB", "NOC", "NOD",
-                       "NO-A", "NO-B", "NO-C", "NO-D"}
-CONSULTANT_KEYWORDS = ["CONSULTANT", "CONSULTANCY"]
-INTERN_KEYWORDS = ["INTERN", "FELLOWSHIP", "FELLOW"]
+# Run this JavaScript on the listing page. For each /jobs/<slug> link, take
+# the SMALLEST ancestor that has this vacancy's Closing date, Location,
+# Staff grade/level and Contract type, and NO links to another job. This
+# avoids pairing a link from one vacancy with the grade of another.
+EXTRACT_CARDS_JS = r"""
+const base = new URL('https://www.unfpa.org/jobs');
+function isDetail(raw) {
+  try {
+    const u = new URL(raw, location.href);
+    if (!['www.unfpa.org','unfpa.org'].includes(u.hostname)) return false;
+    if (!/^\/jobs\/[^/]+\/?$/i.test(u.pathname)) return false;
+    const slug = u.pathname.split('/').filter(Boolean).pop().toLowerCase();
+    if (['faqs','faq','job-contract-types','why-unfpa','pagination','page','search'].includes(slug)) return false;
+    return true;
+  } catch { return false; }
+}
+function canonical(raw) {
+  const u = new URL(raw, location.href);
+  return u.origin + u.pathname.replace(/\/$/, '');
+}
+function visible(el) {
+  return !!(el.getClientRects().length) && getComputedStyle(el).visibility !== 'hidden';
+}
+const output = new Map();
+for (const a of document.querySelectorAll('a[href]')) {
+  if (!visible(a) || !isDetail(a.href)) continue;
+  const target = canonical(a.href);
+  let node = a.parentElement;
+  for (let depth=0; depth<9 && node; depth++, node=node.parentElement) {
+    const txt = (node.innerText || '').trim();
+    if (!txt || txt.length > 2300) continue;
+    if (!/Closing date/i.test(txt) || !/Staff grade\/level/i.test(txt) || !/Contract type/i.test(txt)) continue;
+    const links = new Set([...node.querySelectorAll('a[href]')]
+      .filter(n => isDetail(n.href)).map(n => canonical(n.href)));
+    if (links.size !== 1 || !links.has(target)) continue;
+    const titles = [...node.querySelectorAll('a[href]')]
+      .filter(n => isDetail(n.href) && canonical(n.href)===target)
+      .map(n => (n.innerText || '').trim())
+      .filter(s => s.length>8 && !/^(View Job|Apply|Pagination)$/i.test(s));
+    output.set(target, {url: target, card_text: txt, title_hint: titles[0] || ''});
+    break;
+  }
+}
+return [...output.values()];
+"""
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-def generate_numeric_id(url: str) -> str:
-    """Generate a 16-digit numeric GUID from a URL via MD5."""
-    hex_dig = hashlib.md5(url.encode()).hexdigest()
-    return str(int(hex_dig[:16], 16) % 10000000000000000).zfill(16)
+def normal(text: str) -> str:
+    """Compact title/grade text without losing diacritics."""
+    return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", text or "")).strip()
 
 
-def normalize(text: str) -> str:
-    """Normalize a string for grade/keyword comparison."""
-    if not text:
+def label_value(card_text: str, label: str) -> str:
+    """Read one value from a single UNFPA job card's visible label/value rows."""
+    lines = [normal(s) for s in (card_text or "").splitlines() if normal(s)]
+    norm_label = label.lower()
+    for i, line in enumerate(lines):
+        if line.rstrip(":").casefold() == norm_label:
+            return lines[i + 1] if i + 1 < len(lines) else ""
+        # Some screen layouts have label and value on one line.
+        m = re.match(r"^" + re.escape(label) + r"\s*:\s*(.+)$", line, re.I)
+        if m:
+            return normal(m.group(1))
+    return ""
+
+
+def grade_code(raw: str) -> str:
+    raw = normal(raw).replace("–", "-")
+    if not GRADE_RE.fullmatch(raw):
         return ""
-    # Replace unicode dashes with ASCII hyphen
-    text = unicodedata.normalize("NFKD", text)
-    text = re.sub(r"[\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]", "-", text)
-    text = text.upper().strip()
-    text = re.sub(r"\s+", " ", text)
-    return text
+    return re.sub(r"[\s-]+", "", raw).upper()
 
 
-def expand_compact_grade(text: str) -> str:
-    """Expand compact grade forms like P4 -> P-4, D1 -> D-1, G6 -> G-6, etc."""
-    # Match letter(s) followed directly by digit(s), insert hyphen
-    # Covers P4, D1, G6, SB1, LSC10, NOA etc.
-    return re.sub(r"\b(P|D|G|SB|LSC|NO)(\d+)\b", r"\1-\2", text)
+def eligible(grade: str, contract: str, title: str = "") -> bool:
+    """Never accept a P-grade consultancy or an internship."""
+    if not grade_code(grade):
+        return False
+    if EXCLUDED_CONTRACT_RE.search(contract or ""):
+        return False
+    if re.search(r"\b(?:consultant|consultancy|internship|intern|fellowship)\b", title or "", re.I):
+        return False
+    return True
 
 
-def expand_spaced_grade(text: str) -> str:
-    """Expand spaced grade forms like 'P 4' -> 'P-4', 'G 6' -> 'G-6'."""
-    return re.sub(r"\b(P|D|G|SB|LSC|NO)\s+(\d+)\b", r"\1-\2", text)
-
-
-def normalize_grade(raw: str) -> str:
-    """Full normalization pipeline for a grade string."""
-    n = normalize(raw)
-    n = expand_compact_grade(n)
-    n = expand_spaced_grade(n)
-    return n
-
-
-def contains_consultant(text: str) -> bool:
-    n = normalize(text)
-    return any(kw in n for kw in CONSULTANT_KEYWORDS)
-
-
-def contains_intern(text: str) -> bool:
-    n = normalize(text)
-    return any(kw in n for kw in INTERN_KEYWORDS)
-
-
-def is_excluded_grade(grade_norm: str) -> bool:
-    """Check if grade matches any excluded group (G-*, SB-*, LSC-*, NO*)."""
-    for prefix in EXCLUDED_GRADE_PREFIXES:
-        if prefix in grade_norm:
-            # Check it is actually a grade token
-            pattern = re.compile(r"\b" + re.escape(prefix) + r"\d+\b")
-            if pattern.search(grade_norm):
-                return True
-    for no in EXCLUDED_NO_GRADES:
-        if no in grade_norm:
-            return True
-    return False
-
-
-def is_included_grade(grade_norm: str) -> bool:
-    for g in INCLUDED_GRADES:
-        if g in grade_norm:
-            return True
-    return False
-
-
-def should_include(title: str, grade: str, contract_type: str, category: str) -> bool:
-    """
-    Decision logic (priority order):
-    1) Consultant detected anywhere -> EXCLUDE
-    2) Grade in excluded group -> EXCLUDE
-    3) Grade in included set -> INCLUDE
-    4) Internship/fellowship in grade/contract/category -> INCLUDE
-    5) Title contains intern/fellow -> INCLUDE
-    6) Else -> EXCLUDE
-    """
-    all_fields = f"{title} {grade} {contract_type} {category}"
-
-    # 1) Consultant check across ALL fields
-    if contains_consultant(all_fields):
+def closing_in_future(raw: str, now: datetime | None = None) -> bool:
+    """Interpret source dates in the timezone printed by the UNFPA listing."""
+    now = now or datetime.now(timezone.utc)
+    raw = normal(raw)
+    m = re.search(r"\b(\d{1,2}\s+[A-Za-z]+\s+\d{4})(?:\s+(\d{1,2}:\d{2}))?", raw)
+    if not m:
+        return False  # missing date: fail closed instead of publishing expired jobs
+    try:
+        stamp = m.group(1) + " " + (m.group(2) or "23:59")
+        dt = datetime.strptime(stamp, "%d %B %Y %H:%M").replace(tzinfo=NEW_YORK)
+        return dt > now.astimezone(NEW_YORK)
+    except ValueError:
         return False
 
-    grade_norm = normalize_grade(grade)
-    contract_norm = normalize_grade(contract_type)
-    category_norm = normalize(category)
 
-    # 2) Excluded grades
-    if is_excluded_grade(grade_norm):
-        return False
-
-    # 3) Included grades
-    if is_included_grade(grade_norm):
-        return True
-
-    # 4) Internship/fellowship in grade/contract/category
-    if contains_intern(grade) or contains_intern(contract_type) or contains_intern(category):
-        return True
-
-    # 5) Fallback: title contains intern/fellow
-    if contains_intern(title):
-        return True
-
-    # 6) Default exclude
-    return False
+def valid_job_url(raw: str) -> bool:
+    parts = urlsplit(raw or "")
+    return (parts.scheme == "https" and parts.hostname in {"www.unfpa.org", "unfpa.org"}
+            and bool(re.fullmatch(r"/jobs/[^/]+/?", parts.path, re.I))
+            and parts.path.lower().rstrip("/") not in {"/jobs/pagination", "/jobs/faqs"})
 
 
-# ---------------------------------------------------------------------------
-# Selenium setup
-# ---------------------------------------------------------------------------
 def create_driver():
     opts = Options()
     opts.add_argument("--headless=new")
@@ -160,505 +157,189 @@ def create_driver():
     opts.add_argument("--disable-dev-shm-usage")
     opts.add_argument("--disable-gpu")
     opts.add_argument("--window-size=1920,1080")
-    opts.add_argument(
-        "user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-    )
+    opts.add_argument("--lang=en-US")
+    opts.add_argument("--disable-blink-features=AutomationControlled")
     driver = webdriver.Chrome(options=opts)
-    driver.set_page_load_timeout(60)
+    driver.set_page_load_timeout(55)
     return driver
 
 
-# ---------------------------------------------------------------------------
-# Scraping strategies
-# ---------------------------------------------------------------------------
-def extract_text(el, selector):
-    """Safely extract text from a child element."""
+def detail_title(driver, job_url: str) -> str:
+    """Get the title of the INDIVIDUAL job page, never from another card."""
+    driver.get(job_url)
+    time.sleep(DETAIL_DELAY_SECONDS)
+    page_title = normal(driver.title)
+    # UNFPA pages normally use '<real vacancy title> | United Nations Population Fund'.
+    page_title = re.split(r"\s+\|\s+(?:United Nations Population Fund|UNFPA)\b", page_title, maxsplit=1, flags=re.I)[0]
+    generic = {"UNFPA", "JOBS", "JOB DESCRIPTION", "UNITED NATIONS POPULATION FUND", "PAGINATION"}
+    if len(page_title) >= 9 and page_title.upper() not in generic:
+        return page_title
+    for el in driver.find_elements(By.CSS_SELECTOR, "h1, .page-title, h2"):
+        text = normal(el.text)
+        if len(text) >= 9 and text.upper() not in generic and "UNFPA" not in text.upper()[:8]:
+            return text
+    return ""  # reject if real title cannot be verified
+
+
+def saved_pubdates() -> dict[tuple[str, str], str]:
+    """Retain publication dates only for previously valid, matching titles."""
+    result = {}
+    if not RSS_FILE.exists():
+        return result
     try:
-        child = el.find_element(By.CSS_SELECTOR, selector)
-        return child.text.strip()
-    except Exception:
-        return ""
-
-
-def extract_field_by_label(el, label):
-    """Extract a field value by looking for a label element."""
-    try:
-        labels = el.find_elements(By.XPATH, f".//*[contains(text(),'{label}')]")
-        for lbl in labels:
-            parent = lbl.find_element(By.XPATH, "..")
-            full = parent.text.strip()
-            # Remove the label text to get the value
-            val = full.replace(label, "").strip().lstrip(":").strip()
-            if val:
-                return val
-        return ""
-    except Exception:
-        return ""
-
-
-def strategy_a(driver):
-    """Find job cards by 'View' links that contain /jobs/ hrefs."""
-    jobs = []
-    try:
-        links = driver.find_elements(By.CSS_SELECTOR, "a[href*='/jobs/']")
-        seen = set()
-        for link in links:
-            href = link.get_attribute("href") or ""
-            if "/jobs/" not in href or href in seen:
+        root = ET.parse(RSS_FILE).getroot()
+        for item in root.findall("./channel/item"):
+            title = normal(item.findtext("title") or "")
+            url = normal(item.findtext("link") or "")
+            when = normal(item.findtext("pubDate") or "")
+            if title.upper() in BAD_TITLES or not valid_job_url(url):
                 continue
-            # Skip pagination / filter links
-            if href.rstrip("/") == BASE_URL.rstrip("/"):
-                continue
-            if "?" in href and "/jobs/" not in href.split("?")[0]:
-                continue
-            seen.add(href)
-
-            # Try to get the parent card/container
-            title_text = ""
-            location = ""
-            grade = ""
-            contract_type = ""
-            closing_date = ""
-            category = ""
-
-            # The link text itself might be the title or "View"
-            link_text = link.text.strip()
-
-            # Try walking up to find a container
-            container = None
-            try:
-                container = link.find_element(By.XPATH, "./ancestor::div[contains(@class,'views-row') or contains(@class,'job') or contains(@class,'card') or contains(@class,'item') or contains(@class,'row')]")
-            except Exception:
+            if when:
                 try:
-                    container = link.find_element(By.XPATH, "./ancestor::tr")
-                except Exception:
-                    try:
-                        container = link.find_element(By.XPATH, "./ancestor::li")
-                    except Exception:
-                        pass
-
-            if container:
-                full_text = container.text
-                # Try to extract title - first heading or strong text
-                for sel in ["h2", "h3", "h4", ".title", "strong", "a[href*='/jobs/']"]:
-                    t = extract_text(container, sel)
-                    if t and len(t) > 5 and t.lower() != "view":
-                        title_text = t
-                        break
-
-                # Extract metadata fields
-                location = extract_field_by_label(container, "Location")
-                if not location:
-                    location = extract_field_by_label(container, "Duty Station")
-                grade = extract_field_by_label(container, "Grade")
-                if not grade:
-                    grade = extract_field_by_label(container, "Staff grade")
-                if not grade:
-                    grade = extract_field_by_label(container, "Level")
-                contract_type = extract_field_by_label(container, "Contract")
-                if not contract_type:
-                    contract_type = extract_field_by_label(container, "Type")
-                closing_date = extract_field_by_label(container, "Closing")
-                if not closing_date:
-                    closing_date = extract_field_by_label(container, "Deadline")
-                category = extract_field_by_label(container, "Category")
-                if not category:
-                    category = extract_field_by_label(container, "Job category")
-            else:
-                if link_text and len(link_text) > 5 and link_text.lower() != "view":
-                    title_text = link_text
-
-            if not title_text:
-                title_text = link_text if link_text and link_text.lower() != "view" else ""
-
-            if not title_text or len(title_text) < 5:
-                # Try to extract from URL
-                slug = href.rstrip("/").split("/")[-1]
-                title_text = slug.replace("-", " ").title()
-
-            if title_text and len(title_text) >= 5:
-                jobs.append({
-                    "title": title_text,
-                    "link": href,
-                    "location": location,
-                    "grade": grade,
-                    "contract_type": contract_type,
-                    "closing_date": closing_date,
-                    "category": category,
-                })
-    except Exception as e:
-        print(f"[Strategy A] Error: {e}")
-    return jobs
+                    parsedate_to_datetime(when)
+                    result[url, title] = when
+                except (TypeError, ValueError):
+                    pass
+    except (ET.ParseError, OSError) as exc:
+        print(f"[INFO] Ignoring old RSS pubDates: {exc}")
+    return result
 
 
-def strategy_b(driver):
-    """Scan all anchors for /jobs/ hrefs and extract title from link text or surrounding."""
-    jobs = []
-    try:
-        anchors = driver.find_elements(By.TAG_NAME, "a")
-        seen = set()
-        for a in anchors:
-            href = a.get_attribute("href") or ""
-            if "/jobs/" not in href or href in seen:
-                continue
-            if href.rstrip("/") == BASE_URL.rstrip("/"):
-                continue
-            seen.add(href)
-
-            text = a.text.strip()
-            if not text or len(text) < 5 or text.lower() == "view":
-                slug = href.rstrip("/").split("/")[-1]
-                text = slug.replace("-", " ").title()
-
-            if text and len(text) >= 5:
-                jobs.append({
-                    "title": text,
-                    "link": href,
-                    "location": "",
-                    "grade": "",
-                    "contract_type": "",
-                    "closing_date": "",
-                    "category": "",
-                })
-    except Exception as e:
-        print(f"[Strategy B] Error: {e}")
-    return jobs
+def numeric_guid(job_url: str) -> str:
+    # Preserve original algorithm; stable IDs avoid duplicate import attempts.
+    head = hashlib.md5(job_url.encode("utf-8")).hexdigest()[:16]
+    return str(int(head, 16) % 10**16).zfill(16)
 
 
-def strategy_c(driver):
-    """Locate blocks with Location/Grade/Contract labels."""
-    jobs = []
-    try:
-        # Find elements that contain typical job metadata labels
-        containers = driver.find_elements(
-            By.XPATH,
-            "//*[contains(text(),'Location') or contains(text(),'Staff grade')]"
-            "/ancestor::div[.//a[contains(@href,'/jobs/')]]"
+def rss_xml(jobs: list[dict]) -> bytes:
+    atom = "http://www.w3.org/2005/Atom"
+    ET.register_namespace("atom", atom)
+    rss = ET.Element("rss", version="2.0")
+    channel = ET.SubElement(rss, "channel")
+    ET.SubElement(channel, "title").text = "UNFPA International Professional Vacancies (P/D only)"
+    ET.SubElement(channel, "link").text = BASE_URL
+    ET.SubElement(channel, "description").text = "Open UNFPA staff positions in grades P1-P5 and D1-D2; excludes consultancies, national and expired vacancies."
+    ET.SubElement(channel, "language").text = "en"
+    ET.SubElement(channel, "lastBuildDate").text = format_datetime(datetime.now(timezone.utc))
+    ET.SubElement(channel, f"{{{atom}}}link", {"href": FEED_URL, "rel": "self", "type": "application/rss+xml"})
+    old_dates = saved_pubdates()
+    now_str = format_datetime(datetime.now(timezone.utc))
+    for job in jobs:
+        item = ET.SubElement(channel, "item")
+        ET.SubElement(item, "title").text = job["title"]
+        ET.SubElement(item, "link").text = job["url"]
+        ET.SubElement(item, "guid", isPermaLink="false").text = numeric_guid(job["url"])
+        ET.SubElement(item, "pubDate").text = old_dates.get((job["url"], job["title"]), now_str)
+        ET.SubElement(item, "description").text = (
+            f"UNFPA vacancy: {job['title']}. Grade: {job['grade']}. "
+            f"Duty station: {job['location']}. Contract: {job['contract']}. "
+            f"Closing date: {job['closing']}. Full vacancy: {job['url']}"
         )
-        seen = set()
-        for container in containers:
-            try:
-                link_el = container.find_element(By.CSS_SELECTOR, "a[href*='/jobs/']")
-                href = link_el.get_attribute("href") or ""
-                if href in seen or href.rstrip("/") == BASE_URL.rstrip("/"):
-                    continue
-                seen.add(href)
-
-                title_text = ""
-                for sel in ["h2", "h3", "h4", ".title", "strong"]:
-                    t = extract_text(container, sel)
-                    if t and len(t) > 5:
-                        title_text = t
-                        break
-                if not title_text:
-                    title_text = link_el.text.strip()
-                if not title_text or len(title_text) < 5:
-                    slug = href.rstrip("/").split("/")[-1]
-                    title_text = slug.replace("-", " ").title()
-
-                location = extract_field_by_label(container, "Location")
-                grade = extract_field_by_label(container, "Grade")
-                if not grade:
-                    grade = extract_field_by_label(container, "Staff grade")
-                contract_type = extract_field_by_label(container, "Contract")
-                closing_date = extract_field_by_label(container, "Closing")
-                category = extract_field_by_label(container, "Category")
-
-                jobs.append({
-                    "title": title_text,
-                    "link": href,
-                    "location": location,
-                    "grade": grade,
-                    "contract_type": contract_type,
-                    "closing_date": closing_date,
-                    "category": category,
-                })
-            except Exception:
-                continue
-    except Exception as e:
-        print(f"[Strategy C] Error: {e}")
-    return jobs
+    data = ET.tostring(rss, encoding="utf-8", xml_declaration=True)
+    ET.fromstring(data)
+    return data
 
 
-def merge_jobs(lists):
-    """Merge multiple job lists, preferring entries with more metadata."""
-    by_link = {}
-    for jobs in lists:
-        for job in jobs:
-            link = job["link"]
-            if link not in by_link:
-                by_link[link] = job
-            else:
-                existing = by_link[link]
-                # Prefer the entry with more filled fields
-                existing_filled = sum(1 for v in existing.values() if v)
-                new_filled = sum(1 for v in job.values() if v)
-                if new_filled > existing_filled:
-                    by_link[link] = job
-    return list(by_link.values())
-
-
-def find_next_page(driver):
-    """Try to find and click a 'next' pagination link. Returns True if navigated."""
-    try:
-        # Common pagination patterns
-        selectors = [
-            "li.pager-next a",
-            "a.pager-next",
-            ".pagination .next a",
-            "a[rel='next']",
-            ".pager__item--next a",
-            "li.next a",
-            "a[title='Go to next page']",
-        ]
-        for sel in selectors:
-            try:
-                next_btn = driver.find_element(By.CSS_SELECTOR, sel)
-                if next_btn and next_btn.is_displayed():
-                    next_btn.click()
-                    time.sleep(5)
-                    return True
-            except Exception:
-                continue
-
-        # Fallback: look for "Next" / "›" / ">>" text in links
-        links = driver.find_elements(By.TAG_NAME, "a")
-        for link in links:
-            text = link.text.strip().lower()
-            if text in ("next", "next ›", "next »", "›", "»", ">>"):
-                try:
-                    link.click()
-                    time.sleep(5)
-                    return True
-                except Exception:
-                    continue
-    except Exception:
-        pass
-    return False
-
-
-def scrape_jobs():
-    """Main scraping function. Returns a list of included job dicts."""
+def collect_jobs():
     driver = create_driver()
-    included = []
-    page = 0
-
+    raw_cards = {}
+    found_any = False
+    missing_metadata = 0
+    page_failures = 0
     try:
-        print(f"[Scraper] Loading {BASE_URL}")
-        driver.get(BASE_URL)
-
-        # Wait for JS rendering
-        print(f"[Scraper] Waiting {WAIT_SECONDS}s for JS rendering...")
-        time.sleep(WAIT_SECONDS)
-
-        while len(included) < MAX_INCLUDED:
-            page += 1
-            print(f"\n[Scraper] Processing page {page}")
-
-            # Try all strategies
-            jobs_a = strategy_a(driver)
-            jobs_b = strategy_b(driver)
-            jobs_c = strategy_c(driver)
-
-            print(f"  Strategy A found {len(jobs_a)} jobs")
-            print(f"  Strategy B found {len(jobs_b)} jobs")
-            print(f"  Strategy C found {len(jobs_c)} jobs")
-
-            all_jobs = merge_jobs([jobs_a, jobs_b, jobs_c])
-            print(f"  Merged: {len(all_jobs)} unique jobs")
-
-            if not all_jobs:
-                print("  No jobs found on this page, stopping.")
+        zero_new_pages = 0
+        for page in range(MAX_PAGES):
+            url = BASE_URL if page == 0 else BASE_URL + "?" + urlencode({"page": page})
+            driver.get(url)
+            time.sleep(PAGE_DELAY_SECONDS)
+            cards = driver.execute_script(EXTRACT_CARDS_JS) or []
+            fresh = 0
+            for card in cards:
+                if not valid_job_url(card.get("url", "")):
+                    continue
+                found_any = True
+                if card["url"] not in raw_cards:
+                    raw_cards[card["url"]] = card
+                    fresh += 1
+            print(f"[LIST] page={page} candidate_cards={len(cards)} new={fresh} total={len(raw_cards)}")
+            if fresh == 0:
+                zero_new_pages += 1
+            else:
+                zero_new_pages = 0
+            if zero_new_pages >= 2:
                 break
 
-            new_on_page = 0
-            for job in all_jobs:
-                if len(included) >= MAX_INCLUDED:
-                    break
+        print(f"[LIST] unique single-vacancy cards={len(raw_cards)}")
+        if not found_any:
+            raise RuntimeError("No individual job cards found; listing layout may have changed")
 
-                title = job["title"]
-                grade = job.get("grade", "")
-                contract_type = job.get("contract_type", "")
-                category = job.get("category", "")
+        eligible_cards = []
+        for card in raw_cards.values():
+            txt = card.get("card_text", "")
+            grade = label_value(txt, "Staff grade/level")
+            contract = label_value(txt, "Contract type")
+            location = label_value(txt, "Location")
+            closing = label_value(txt, "Closing date")
+            if not grade or not closing or not contract:
+                missing_metadata += 1
+                continue
+            if not grade_code(grade):
+                continue
+            if not eligible(grade, contract, card.get("title_hint", "")):
+                continue
+            if not closing_in_future(closing):
+                continue
+            eligible_cards.append({
+                "url": card["url"], "grade": grade_code(grade),
+                "contract": contract, "location": location or "See vacancy",
+                "closing": closing,
+            })
+        print(f"[FILTER] eligible cards={len(eligible_cards)} with missing metadata={missing_metadata}")
+        if len(raw_cards) > 0 and missing_metadata == len(raw_cards):
+            raise RuntimeError("No complete grade/date/contract metadata found; refusing to replace RSS")
 
-                if should_include(title, grade, contract_type, category):
-                    included.append(job)
-                    new_on_page += 1
-                    print(f"  + INCLUDED: {title} (grade={grade}, contract={contract_type})")
-                else:
-                    print(f"  - excluded: {title} (grade={grade}, contract={contract_type})")
+        verified = []
+        for card in eligible_cards[:MAX_INCLUDED]:
+            try:
+                title = detail_title(driver, card["url"])
+            except Exception as exc:
+                page_failures += 1
+                print(f"[WARN] Detail fetch failed: {card['url']} ({type(exc).__name__})")
+                continue
+            if not title or title.upper() in BAD_TITLES:
+                print(f"[WARN] Unverified title; rejecting {card['url']}")
+                page_failures += 1
+                continue
+            if not eligible(card["grade"], card["contract"], title):
+                print(f"[FILTER] Excluding non-staff title: {title}")
+                continue
+            verified.append({**card, "title": title})
+            print(f"[OK] {card['grade']} | {title[:90]} | {card['url']}")
 
-            print(f"  Included {new_on_page} from page {page} (total: {len(included)})")
-
-            if len(included) >= MAX_INCLUDED:
-                break
-
-            # Try next page
-            if not find_next_page(driver):
-                print("  No more pages.")
-                break
-
-            print(f"  Navigated to next page, waiting...")
-            time.sleep(WAIT_SECONDS)
-
-    except Exception as e:
-        print(f"[Scraper] Fatal error: {e}")
+        # Don't wipe a good feed if detail extraction broke for all P/D jobs.
+        if eligible_cards and not verified:
+            raise RuntimeError("Eligible cards existed but no individual job detail could be verified")
+        print(f"[RESULT] parsed_cards={len(raw_cards)} eligible={len(eligible_cards)} verified={len(verified)} detail_errors={page_failures}")
+        return verified
     finally:
         driver.quit()
 
-    print(f"\n[Scraper] Total included jobs: {len(included)}")
-    return included
 
-
-# ---------------------------------------------------------------------------
-# RSS generation
-# ---------------------------------------------------------------------------
-def load_existing_feed():
-    """Load existing RSS feed and return dict of link->item_dict."""
-    existing = {}
-    if not os.path.exists(RSS_FILE):
-        return existing
+def main() -> int:
+    print("=== UNFPA international professional RSS rebuild ===")
     try:
-        tree = ET.parse(RSS_FILE)
-        root = tree.getroot()
-        ns = {"atom": "http://www.w3.org/2005/Atom"}
-        channel = root.find("channel")
-        if channel is None:
-            return existing
-        for item in channel.findall("item"):
-            link_el = item.find("link")
-            if link_el is not None and link_el.text:
-                link = link_el.text.strip()
-                existing[link] = {
-                    "title": (item.find("title").text or "").strip() if item.find("title") is not None else "",
-                    "link": link,
-                    "description": (item.find("description").text or "").strip() if item.find("description") is not None else "",
-                    "guid": (item.find("guid").text or "").strip() if item.find("guid") is not None else "",
-                    "pubDate": (item.find("pubDate").text or "").strip() if item.find("pubDate") is not None else "",
-                }
-    except Exception as e:
-        print(f"[RSS] Error loading existing feed: {e}")
-    return existing
+        jobs = collect_jobs()
+        data = rss_xml(jobs)  # No old items appended; removes 'Pagination' pollution.
+        tmp = RSS_FILE.with_suffix(".xml.tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, RSS_FILE)
+        print(f"[SUCCESS] Published {len(jobs)} verified current jobs to {RSS_FILE}")
+        return 0
+    except Exception as exc:
+        print(f"[ERROR] {type(exc).__name__}: {exc}")
+        print("[SAFEGUARD] Existing RSS file was NOT overwritten.")
+        return 2
 
 
-def build_description(job):
-    """Build CDATA description text for a job."""
-    title = job.get("title", "")
-    location = job.get("location", "Unknown")
-    grade = job.get("grade", "")
-    contract_type = job.get("contract_type", "")
-    closing_date = job.get("closing_date", "")
-
-    desc = f"UNFPA has a vacancy for the position of {title}. Location: {location}."
-    if grade:
-        desc += f" Grade: {grade}."
-    if contract_type:
-        desc += f" Contract type: {contract_type}."
-    if closing_date:
-        desc += f" Closing date: {closing_date}."
-    return desc
-
-
-def generate_rss(new_jobs):
-    """Generate/update the RSS feed XML file."""
-    now_rfc2822 = format_datetime(datetime.now(timezone.utc))
-
-    # Load existing items
-    existing = load_existing_feed()
-    existing_links = set(existing.keys())
-    print(f"[RSS] Existing items in feed: {len(existing)}")
-
-    # Count truly new
-    truly_new = [j for j in new_jobs if j["link"] not in existing_links]
-    print(f"[RSS] New items to add: {len(truly_new)}")
-
-    # Build XML
-    NSMAP_DC = "http://purl.org/dc/elements/1.1/"
-    NSMAP_ATOM = "http://www.w3.org/2005/Atom"
-
-    ET.register_namespace("dc", NSMAP_DC)
-    ET.register_namespace("atom", NSMAP_ATOM)
-
-    rss = ET.Element("rss", version="2.0")
-    rss.set("xmlns:dc", NSMAP_DC)
-    rss.set("xmlns:atom", NSMAP_ATOM)
-
-    channel = ET.SubElement(rss, "channel")
-    ET.SubElement(channel, "title").text = "UNFPA Job Vacancies"
-    ET.SubElement(channel, "link").text = "https://www.unfpa.org/jobs"
-    ET.SubElement(channel, "description").text = "List of vacancies at UNFPA"
-    ET.SubElement(channel, "language").text = "en"
-
-    atom_link = ET.SubElement(channel, "atom:link")
-    atom_link.set("href", "https://cinfoposte.github.io/unfpa-jobs/unfpa_jobs.xml")
-    atom_link.set("rel", "self")
-    atom_link.set("type", "application/rss+xml")
-
-    ET.SubElement(channel, "pubDate").text = now_rfc2822
-
-    # Add existing items
-    for link, data in existing.items():
-        item = ET.SubElement(channel, "item")
-        ET.SubElement(item, "title").text = data.get("title", "")
-        ET.SubElement(item, "link").text = data["link"]
-        ET.SubElement(item, "description").text = data.get("description", "")
-        guid = ET.SubElement(item, "guid")
-        guid.set("isPermaLink", "false")
-        guid.text = data.get("guid", generate_numeric_id(link))
-        ET.SubElement(item, "pubDate").text = data.get("pubDate", now_rfc2822)
-        source = ET.SubElement(item, "source")
-        source.set("url", "https://www.unfpa.org/jobs")
-        source.text = "UNFPA Job Vacancies"
-
-    # Add new items
-    for job in truly_new:
-        item = ET.SubElement(channel, "item")
-        ET.SubElement(item, "title").text = job["title"]
-        ET.SubElement(item, "link").text = job["link"]
-        ET.SubElement(item, "description").text = build_description(job)
-        guid = ET.SubElement(item, "guid")
-        guid.set("isPermaLink", "false")
-        guid.text = generate_numeric_id(job["link"])
-        ET.SubElement(item, "pubDate").text = now_rfc2822
-        source = ET.SubElement(item, "source")
-        source.set("url", "https://www.unfpa.org/jobs")
-        source.text = "UNFPA Job Vacancies"
-
-    # Convert to string with CDATA for descriptions
-    rough_xml = ET.tostring(rss, encoding="unicode", xml_declaration=False)
-
-    # Use minidom for pretty printing and CDATA handling
-    dom = minidom.parseString(f'<?xml version="1.0" encoding="UTF-8"?>{rough_xml}')
-
-    # Replace description text nodes with CDATA sections
-    for desc_node in dom.getElementsByTagName("description"):
-        if desc_node.firstChild and desc_node.firstChild.nodeType == desc_node.TEXT_NODE:
-            text = desc_node.firstChild.nodeValue
-            desc_node.removeChild(desc_node.firstChild)
-            cdata = dom.createCDATASection(text)
-            desc_node.appendChild(cdata)
-
-    xml_str = dom.toprettyxml(indent="  ", encoding=None)
-    # Remove extra blank lines from minidom output
-    lines = [line for line in xml_str.split("\n") if line.strip()]
-    xml_str = "\n".join(lines) + "\n"
-
-    with open(RSS_FILE, "w", encoding="utf-8") as f:
-        f.write(xml_str)
-
-    print(f"[RSS] Feed written to {RSS_FILE}")
-    total = len(existing) + len(truly_new)
-    print(f"[RSS] Total items in feed: {total}")
-
-
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
 if __name__ == "__main__":
-    print("=" * 60)
-    print("UNFPA Job Vacancies Scraper")
-    print("=" * 60)
-    jobs = scrape_jobs()
-    generate_rss(jobs)
-    print("\nDone.")
+    sys.exit(main())
